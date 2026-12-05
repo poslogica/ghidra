@@ -10,6 +10,28 @@ From the root directory of your Ghidra release, run the following command.
 
 This will build the ghidra docker image with a tag corresponding to the release version of Ghidra.
 
+### Building from a source checkout
+
+`build-docker-image.sh` requires a built release (it needs `ghidraRun`, the installed
+distribution layout and the PyGhidra wheel).  To build an image directly from a source
+checkout, use `Dockerfile.source` instead:
+
+```
+./docker/build-source-image.sh
+# or, equivalently, from the repository root:
+docker build -f docker/Dockerfile.source -t ghidra:local .
+```
+
+The build runs upstream's own CI steps (`fetchDependencies` and `buildGhidra`) inside the
+image, installs the resulting distribution to `/ghidra`, compiles the BSim PostgreSQL
+server and creates the PyGhidra virtual environment.  Expect a long first build (the
+Gradle dependency download and the full Ghidra build); later builds reuse BuildKit's
+Gradle cache.
+
+Natives (decompiler, demangler, ...) are built for the platform of the build container.
+Build natively for the platform you intend to run the image on (for example
+`linux/arm64` on Apple silicon).
+
 
 ## The MODE environment variable
 

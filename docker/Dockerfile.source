@@ -1,0 +1,121 @@
+###############################################################
+# Dockerfile.source
+#
+# Builds a container image of Ghidra straight from this source
+# tree, without needing a pre-built release (unlike docker/Dockerfile,
+# which expects ghidraRun, the installed distribution layout and the
+# PyGhidra wheel to already exist).
+#
+# Usage, from the repository root:
+#
+#   docker build -f docker/Dockerfile.source -t ghidra:local .
+#
+# or:
+#
+#   ./docker/build-source-image.sh
+#
+# The build stage performs the full Gradle build (Ghidra upstream CI
+# runs the same two commands: fetchDependencies then buildGhidra), then
+# installs the resulting distribution, compiles BSim's PostgreSQL and
+# creates the PyGhidra virtual environment.  The runtime stage contains
+# only the finished installation plus a JDK.
+#
+# Platform note: natives are built for the platform of the build
+# container.  Build natively (linux/arm64 on Apple silicon, linux/amd64
+# otherwise) to get working decompiler/demangler binaries.
+###############################################################
+
+# Ubuntu 24.04 (noble) based Temurin image: matches the JDK 25 required by
+# Ghidra/application.properties and ships a Python 3.12 interpreter, for which
+# the PyGhidra build can install pre-built JPype wheels.
+FROM eclipse-temurin:25-jdk-noble AS build
+
+ARG DEBIAN_FRONTEND=noninteractive
+
+ENV JAVA_HOME=/opt/java/openjdk \
+	GRADLE_USER_HOME=/root/.gradle
+
+# Build dependencies:
+#  - JDK 25 and Gradle 9 (Ghidra's gradlew downloads Gradle) build the Java code
+#  - python3 is needed for the PyGhidra wheel, type stubs and script checks
+#  - gcc/g++/make/libssl-dev/zlib1g-dev/libreadline-dev are for the Ghidra
+#    natives and the BSim PostgreSQL build
+RUN apt-get update \
+	&& apt-get install -y --no-install-recommends \
+		bash bison build-essential ca-certificates curl file flex git \
+		libreadline-dev libssl-dev make pkg-config python3 python3-dev \
+		python3-pip python3-venv unzip zip zlib1g-dev \
+	&& rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+
+# Only the source tree is needed; .dockerignore keeps .git and build output out
+# of the context.
+COPY . .
+
+# 1) Fetch the third-party artifacts that are not on Maven Central (ghidra-data
+#    assets, Z3, PostgreSQL source, Python wheels).  BuildKit caches the Gradle
+#    home so a rebuild does not download everything again.
+RUN --mount=type=cache,target=/root/.gradle \
+	./gradlew -I gradle/support/fetchDependencies.gradle \
+		-DhideDownloadProgress -DnoEclipse --no-daemon
+
+# 2) Build the full distribution for the current platform.  Produces
+#    build/dist/ghidra_<version>_<release>_<date>.zip
+RUN --mount=type=cache,target=/root/.gradle \
+	./gradlew buildGhidra --no-daemon --parallel
+
+# 3) Install the release at /ghidra (same location as the upstream image), build
+#    BSim's PostgreSQL, and create the PyGhidra virtual environment.  Keeping
+#    /ghidra here and in the runtime stage means the venv's absolute paths and
+#    the JDK discovery files stay valid.
+RUN set -eux; \
+	mkdir -p /tmp/unzip /ghidra; \
+	unzip -q build/dist/ghidra_*.zip -d /tmp/unzip; \
+	cp -a /tmp/unzip/ghidra_*/. /ghidra/; \
+	rm -rf /tmp/unzip; \
+	cp dependencies/BSim/postgresql-*.tar.gz /ghidra/Ghidra/Features/BSim/support/; \
+	/ghidra/Ghidra/Features/BSim/support/make-postgres.sh; \
+	python3 -m venv /ghidra/venv; \
+	/ghidra/venv/bin/python3 -m pip install --upgrade pip; \
+	/ghidra/venv/bin/python3 -m pip install --no-index \
+		-f /ghidra/Ghidra/Features/PyGhidra/pypkg/dist pyghidra
+
+
+FROM eclipse-temurin:25-jdk-noble AS runtime
+
+ARG GHIDRA_VERSION=unknown
+ARG GHIDRA_REVISION=unknown
+
+LABEL org.opencontainers.image.title="ghidra" \
+	org.opencontainers.image.description="Ghidra built from source (branch hardened-runtime)" \
+	org.opencontainers.image.source="https://github.com/poslogica/ghidra" \
+	org.opencontainers.image.licenses="Apache-2.0" \
+	org.opencontainers.image.version="${GHIDRA_VERSION}" \
+	org.opencontainers.image.revision="${GHIDRA_REVISION}"
+
+ENV JAVA_HOME=/opt/java/openjdk \
+	GHIDRA_INSTALL_DIR=/ghidra \
+	LD_LIBRARY_PATH=/opt/java/openjdk/lib:/opt/java/openjdk/lib/server
+
+# Runtime dependencies: python3 for the PyGhidra venv (must match the Python
+# minor version used in the build stage, hence the same base image), and the
+# X11 client libraries needed for gui/pyghidra GUI mode.
+RUN apt-get update \
+	&& apt-get install -y --no-install-recommends \
+		bash ca-certificates fonts-dejavu-core libxext6 libxi6 libxrender1 \
+		libxtst6 python3 python3-venv \
+	&& rm -rf /var/lib/apt/lists/* \
+	&& groupadd -g 1001 ghidra \
+	&& useradd -u 1001 -g ghidra -m -s /bin/bash ghidra
+
+WORKDIR /ghidra
+
+# The entrypoint is not part of the distribution zip, so take it from the
+# source tree.  Both copies stay in sync because the image is built from the
+# branch that contains them.
+COPY --from=build --chown=1001:1001 /ghidra /ghidra
+COPY --chown=1001:1001 docker/entrypoint.sh /ghidra/docker/entrypoint.sh
+
+USER ghidra
+ENTRYPOINT ["/bin/bash", "/ghidra/docker/entrypoint.sh"]

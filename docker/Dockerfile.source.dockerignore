@@ -1,0 +1,10 @@
+# Build context for docker/Dockerfile.source
+# The build stage compiles Ghidra, so only the source tree is needed.
+.git
+.gitignore
+**/.gradle
+**/build
+**/build-output
+dependencies
+docker/docker-source.log
+docker/docker.log
