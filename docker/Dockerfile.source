@@ -25,10 +25,12 @@
 # otherwise) to get working decompiler/demangler binaries.
 ###############################################################
 
-# Ubuntu 24.04 (noble) based Temurin image: matches the JDK 25 required by
-# Ghidra/application.properties and ships a Python 3.12 interpreter, for which
-# the PyGhidra build can install pre-built JPype wheels.
-FROM eclipse-temurin:25-jdk-noble AS build
+# Our own Debian base, not a registry image: Debian trixie ships OpenJDK 25
+# (the JDK Ghidra/application.properties requires) and Python 3.13, for which
+# the PyGhidra build installs pre-built JPype wheels (jpype1 1.8.1 verified).
+# A consumer can point DEBIAN_BASE at its own copy; the default is ours.
+ARG DEBIAN_BASE=basewarden-debian:basewarden
+FROM ${DEBIAN_BASE} AS build
 
 ARG DEBIAN_FRONTEND=noninteractive
 
@@ -40,12 +42,18 @@ ENV JAVA_HOME=/opt/java/openjdk \
 #  - python3 is needed for the PyGhidra wheel, type stubs and script checks
 #  - gcc/g++/make/libssl-dev/zlib1g-dev/libreadline-dev are for the Ghidra
 #    natives and the BSim PostgreSQL build
-RUN apt-get update \
-	&& apt-get install -y --no-install-recommends \
+RUN set -eux; \
+	apt-get update; \
+	apt-get install -y --no-install-recommends \
 		bash bison build-essential ca-certificates curl file flex git \
-		libreadline-dev libssl-dev make pkg-config python3 python3-dev \
-		python3-pip python3-venv unzip zip zlib1g-dev \
-	&& rm -rf /var/lib/apt/lists/*
+		libreadline-dev libssl-dev make openjdk-25-jdk-headless pkg-config \
+		python3 python3-dev python3-pip python3-venv unzip zip zlib1g-dev; \
+	rm -rf /var/lib/apt/lists/*; \
+	# /opt/java/openjdk is the path JAVA_HOME and the sidecar's JAVA_HOME_OVERRIDE
+	# expect; Debian names the JDK directory after the architecture.
+	mkdir -p /opt/java; \
+	ln -s "$(ls -d /usr/lib/jvm/java-25-openjdk-* | head -n1)" /opt/java/openjdk; \
+	/opt/java/openjdk/bin/java -version
 
 WORKDIR /src
 
@@ -82,7 +90,7 @@ RUN set -eux; \
 		-f /ghidra/Ghidra/Features/PyGhidra/pypkg/dist pyghidra
 
 
-FROM eclipse-temurin:25-jdk-noble AS runtime
+FROM ${DEBIAN_BASE} AS runtime
 
 ARG GHIDRA_VERSION=unknown
 ARG GHIDRA_REVISION=unknown
@@ -112,7 +120,9 @@ RUN set -eux; \
 	apt-get -y upgrade; \
 	apt-get install -y --no-install-recommends \
 		bash ca-certificates fonts-dejavu-core libxext6 libxi6 libxrender1 \
-		libxtst6 python3 python3-venv; \
+		libxtst6 openjdk-25-jdk-headless python3 python3-venv; \
+	mkdir -p /opt/java; \
+	ln -s "$(ls -d /usr/lib/jvm/java-25-openjdk-* | head -n1)" /opt/java/openjdk; \
 	rm -rf /var/lib/apt/lists/*; \
 	groupadd -g 1001 ghidra; \
 	useradd -u 1001 -g ghidra -m -s /bin/bash ghidra
